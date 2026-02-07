@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import ScoreDisplay from './ScoreDisplay';
 import './InterviewSession.css';
 
-function InterviewSession({ sessionId, interviewData, onComplete, apiUrl }) {
+function InterviewSession({ sessionId, interviewData, onComplete, apiUrl, authToken }) {
   const [answer, setAnswer] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [currentScores, setCurrentScores] = useState(null);
@@ -19,11 +19,12 @@ function InterviewSession({ sessionId, interviewData, onComplete, apiUrl }) {
 
     setIsLoading(true);
     try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
       const response = await fetch(`${apiUrl}/interviews/${sessionId}/answer`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers,
         body: JSON.stringify({ answer })
       });
       const data = await response.json();

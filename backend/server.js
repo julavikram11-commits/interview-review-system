@@ -2,6 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const path = require('path');
+const bcryptjs = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
 const app = express();
@@ -9,6 +11,30 @@ const app = express();
 // Middleware
 app.use(cors());
 app.use(bodyParser.json());
+
+// JWT Secret (use environment variable or default for development)
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+
+// In-memory user storage
+const users = {};
+
+// Authentication middleware
+const authenticateToken = (req, res, next) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  
+  if (!token) {
+    return res.status(401).json({ error: 'Access token required' });
+  }
+  
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) {
+      return res.status(403).json({ error: 'Invalid or expired token' });
+    }
+    req.user = user;
+    next();
+  });
+};
 
 // Serve static files from frontend build
 app.use(express.static(path.join(__dirname, '../frontend/build')));
@@ -65,131 +91,299 @@ const scoringEngine = {
   scoreClarity: (answer) => {
     if (!answer || answer.trim().length === 0) return 0;
     
-    // Check for conciseness and structure
-    const sentences = answer.split('.').filter(s => s.trim().length > 0);
-    const avgSentenceLength = answer.split(' ').length / sentences.length;
+    const sentences = answer.split(/[.!?]+/).filter(s => s.trim().length > 0);
+    if (sentences.length === 0) return 0;
     
-    // Ideal: 2-4 word average per sentence for clarity
-    let clarityScore = 50;
+    // Check grammatical completeness
+    const words = answer.split(/\s+/);
+    const avgWordsPerSentence = words.length / sentences.length;
     
-    if (avgSentenceLength >= 8 && avgSentenceLength <= 20) {
-      clarityScore = 90;
-    } else if (avgSentenceLength >= 6 && avgSentenceLength <= 25) {
-      clarityScore = 75;
-    } else if (avgSentenceLength > 30) {
-      clarityScore = 40; // Too complex
+    // Ideal range: 10-20 words per sentence
+    let clarityScore = 0;
+    if (avgWordsPerSentence < 5) {
+      clarityScore = 30; // Too fragmented
+    } else if (avgWordsPerSentence >= 10 && avgWordsPerSentence <= 20) {
+      clarityScore = 95; // Ideal
+    } else if (avgWordsPerSentence >= 8 && avgWordsPerSentence <= 25) {
+      clarityScore = 85; // Good
+    } else if (avgWordsPerSentence > 40) {
+      clarityScore = 40; // Too verbose
+    } else {
+      clarityScore = 70; // Acceptable
     }
     
-    // Check for keywords like "First", "Then", "Finally" (structure indicators)
-    const structureKeywords = ['first', 'second', 'third', 'then', 'next', 'finally', 'meanwhile', 'also'];
-    const hasStructure = structureKeywords.some(keyword => answer.toLowerCase().includes(keyword));
+    // Bonus for structure indicators
+    const structureKeywords = ['first', 'second', 'third', 'then', 'next', 'finally', 'meanwhile', 'also', 'additionally', 'furthermore', 'therefore', 'in conclusion'];
+    const structureCount = structureKeywords.filter(keyword => answer.toLowerCase().includes(keyword)).length;
+    clarityScore = Math.min(100, clarityScore + (structureCount * 3));
     
-    if (hasStructure) clarityScore += 10;
-    
-    return Math.min(100, clarityScore);
+    return clarityScore;
   },
 
   scoreTechnicalAccuracy: (answer, category) => {
     if (!answer || answer.trim().length === 0) return 0;
     
-    let accuracy = 50;
+    let accuracy = 40; // Base score
+    const answerLower = answer.toLowerCase();
+    const words = answer.split(/\s+/);
     
     // Technical keywords that indicate good understanding
     const technicalKeywords = {
-      'database': ['schema', 'index', 'query', 'optimization', 'normalization', 'acid', 'transaction'],
-      'api': ['endpoint', 'rest', 'http', 'status', 'authentication', 'rate limiting', 'caching'],
-      'general': ['architecture', 'scalability', 'performance', 'security', 'testing', 'deployment']
+      'technical': ['api', 'database', 'query', 'cache', 'index', 'schema', 'transaction', 'optimization', 'scalable', 'architecture', 'load', 'balance', 'http', 'rest', 'authentication', 'security', 'normalization', 'acid', 'deployment', 'testing', 'performance', 'monitoring'],
+      'behavioral': ['team', 'collaborate', 'communication', 'feedback', 'conflict', 'solution', 'improve', 'learn', 'process', 'experience', 'approach'],
+      'problem': ['analyze', 'breakdown', 'steps', 'algorithm', 'logic', 'data', 'structure', 'solution', 'efficient', 'optimize', 'complexity', 'edge case']
     };
     
-    const answerLower = answer.toLowerCase();
+    // Count technical keyword matches
     let keywordMatches = 0;
-    
     for (const keywords of Object.values(technicalKeywords)) {
       keywordMatches += keywords.filter(keyword => answerLower.includes(keyword)).length;
     }
     
-    accuracy += keywordMatches * 5;
+    accuracy += Math.min(keywordMatches * 4, 40); // Max +40 from keywords
     
-    // Check for anti-patterns or common mistakes
-    const antiPatterns = ['should be', 'might be', 'i think', 'maybe', 'probably'];
-    const hasUncertainty = antiPatterns.filter(pattern => answerLower.includes(pattern)).length > 2;
+    // Penalize uncertainty expressions
+    const uncertaintyPhrases = ['might', 'maybe', 'possibly', 'probably', 'i think', 'i guess', 'not sure', 'unsure', 'i believe', 'could be'];
+    const uncertaintyCount = uncertaintyPhrases.filter(phrase => answerLower.includes(phrase)).length;
+    accuracy -= uncertaintyCount * 3;
     
-    if (hasUncertainty) accuracy -= 15;
+    // Bonus for specific examples
+    if (answerLower.includes('for example') || answerLower.includes('eg') || answerLower.includes('such as') || answerLower.includes('instance')) {
+      accuracy += 10;
+    }
     
-    return Math.min(100, Math.max(35, accuracy));
+    // Bonus for quantifiable answers
+    if (/\d+/.test(answer)) {
+      accuracy += 5;
+    }
+    
+    return Math.min(100, Math.max(10, accuracy));
   },
 
   scoreCompleteness: (answer) => {
     if (!answer || answer.trim().length === 0) return 0;
     
     const wordCount = answer.split(/\s+/).length;
-    let completenessScore = 30;
+    const sentences = answer.split(/[.!?]+/).filter(s => s.trim().length > 0).length;
     
-    // Scoring based on answer length (word count)
-    if (wordCount >= 30 && wordCount <= 100) {
-      completenessScore = 90;
-    } else if (wordCount >= 20 && wordCount <= 150) {
-      completenessScore = 80;
-    } else if (wordCount >= 50 && wordCount <= 300) {
+    let completenessScore = 40;
+    
+    // Scoring based on answer length and structure
+    if (wordCount >= 40 && wordCount <= 120 && sentences >= 3) {
+      completenessScore = 95; // Ideal comprehensive answer
+    } else if (wordCount >= 30 && wordCount <= 150 && sentences >= 2) {
       completenessScore = 85;
-    } else if (wordCount > 300) {
-      completenessScore = 70; // Potentially too verbose
-    } else if (wordCount < 20) {
-      completenessScore = 50;
+    } else if (wordCount >= 20 && wordCount <= 200) {
+      completenessScore = 75;
+    } else if (wordCount >= 60 && wordCount <= 300) {
+      completenessScore = 80;
+    } else if (wordCount > 300 && sentences >= 5) {
+      completenessScore = 70; // Verbose but comprehensive
+    } else if (wordCount < 15) {
+      completenessScore = 30; // Too brief
+    } else if (sentences < 1) {
+      completenessScore = 25; // Not enough structure
     }
     
-    return completenessScore;
+    return Math.min(100, completenessScore);
   },
 
   scoreConfidence: (answer) => {
     if (!answer || answer.trim().length === 0) return 0;
     
     const answerLower = answer.toLowerCase();
-    let confidenceScore = 70;
+    let confidenceScore = 50; // Neutral baseline
     
-    // Positive confidence indicators
-    const positiveIndicators = ['definitely', 'clearly', 'absolutely', 'certainly', 'strong', 'robust', 'reliable', 'proven'];
-    const negativeIndicators = ['might', 'maybe', 'possibly', 'unsure', 'not sure', 'i think', 'seems like', 'could be'];
+    // Positive confidence indicators with point values
+    const positiveIndicators = {
+      'definitely': 5,
+      'certainly': 5,
+      'absolutely': 5,
+      'clearly': 4,
+      'proven': 4,
+      'strong': 3,
+      'robust': 3,
+      'reliable': 3,
+      'always': 2,
+      'will': 2
+    };
     
-    const positiveCount = positiveIndicators.filter(indicator => answerLower.includes(indicator)).length;
-    const negativeCount = negativeIndicators.filter(indicator => answerLower.includes(indicator)).length;
+    // Negative confidence indicators with penalty values
+    const negativeIndicators = {
+      'might': -5,
+      'maybe': -5,
+      'possibly': -4,
+      'probably': -4,
+      'i think': -4,
+      'i guess': -5,
+      'unsure': -6,
+      'not sure': -6,
+      'could be': -4,
+      'seems': -2,
+      'perhaps': -3,
+      'somewhat': -2,
+      'i believe': -2
+    };
     
-    confidenceScore += positiveCount * 5;
-    confidenceScore -= negativeCount * 8;
+    // Count positive indicators
+    for (const [phrase, points] of Object.entries(positiveIndicators)) {
+      if (answerLower.includes(phrase)) {
+        confidenceScore += points;
+      }
+    }
     
-    // Check for examples or concrete details (indicates confidence)
-    const hasExamples = /\b(for example|e\.g\.|instance|specifically|like when|such as)\b/i.test(answer);
-    if (hasExamples) confidenceScore += 10;
+    // Count negative indicators
+    for (const [phrase, penalty] of Object.entries(negativeIndicators)) {
+      if (answerLower.includes(phrase)) {
+        confidenceScore += penalty; // penalty is already negative
+      }
+    }
     
-    return Math.min(100, Math.max(30, confidenceScore));
+    // Bonus for providing examples or evidence
+    const evidenceBonus = (
+      (answerLower.includes('for example') || answerLower.includes('for instance')) ? 8 :
+      (answerLower.includes('such as')) ? 6 :
+      (answerLower.includes('like')) ? 3 : 0
+    );
+    confidenceScore += evidenceBonus;
+    
+    // Bonus for specific action words (shows confidence)
+    const actionWords = ['implement', 'create', 'build', 'design', 'develop', 'establish', 'set up', 'configure', 'manage', 'handle', 'resolve', 'solve'];
+    const actionWordCount = actionWords.filter(word => answerLower.includes(word)).length;
+    confidenceScore += Math.min(actionWordCount * 2, 12);
+    
+    // Penalty for tentative language
+    if (/^i don't|^i can't|^i'm not|^not really|^not exactly/.test(answerLower)) {
+      confidenceScore -= 15;
+    }
+    
+    return Math.min(100, Math.max(10, confidenceScore));
   }
 };
 
 // In-memory interview sessions storage
 const interviewSessions = {};
 
-// API Routes
+// Authentication Routes
+
+// Register a new user
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { username, email, password } = req.body;
+    
+    // Validation
+    if (!username || !email || !password) {
+      return res.status(400).json({ error: 'Username, email, and password are required' });
+    }
+    
+    if (users[username]) {
+      return res.status(400).json({ error: 'Username already exists' });
+    }
+    
+    // Check for existing email
+    const emailExists = Object.values(users).some(user => user.email === email);
+    if (emailExists) {
+      return res.status(400).json({ error: 'Email already registered' });
+    }
+    
+    // Hash password
+    const hashedPassword = await bcryptjs.hash(password, 10);
+    
+    // Create user
+    users[username] = {
+      username,
+      email,
+      password: hashedPassword,
+      createdAt: new Date(),
+      interviews: []
+    };
+    
+    // Generate JWT token
+    const token = jwt.sign({ username, email }, JWT_SECRET, { expiresIn: '7d' });
+    
+    res.json({
+      message: 'User registered successfully',
+      token,
+      user: { username, email }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Registration failed' });
+  }
+});
+
+// Login user
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    
+    // Validation
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password are required' });
+    }
+    
+    const user = users[username];
+    
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    
+    // Compare passwords
+    const isPasswordValid = await bcryptjs.compare(password, user.password);
+    
+    if (!isPasswordValid) {
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    
+    // Generate JWT token
+    const token = jwt.sign({ username: user.username, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
+    
+    res.json({
+      message: 'Login successful',
+      token,
+      user: { username: user.username, email: user.email }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+// Verify token (check authentication status)
+app.post('/api/auth/verify', authenticateToken, (req, res) => {
+  res.json({
+    message: 'Token is valid',
+    user: req.user
+  });
+});
+
+// Interview Routes (Protected)
 
 // Get all interview questions
-app.get('/api/questions', (req, res) => {
+app.get('/api/questions', authenticateToken, (req, res) => {
   res.json(interviewQuestions);
 });
 
 // Start a new interview session
-app.post('/api/interviews/start', (req, res) => {
+app.post('/api/interviews/start', authenticateToken, (req, res) => {
   const { candidateName, position, interviewer } = req.body;
+  const effectiveInterviewer = interviewer || req.user.username;
   
   const sessionId = Date.now().toString();
   interviewSessions[sessionId] = {
     id: sessionId,
+    userId: req.user.username,
     candidateName,
     position,
-    interviewer,
+    interviewer: effectiveInterviewer,
     startTime: new Date(),
     answers: [],
     currentQuestionIndex: 0,
     questions: shuffleArray([...interviewQuestions]).slice(0, 5) // Select 5 random questions
   };
+  
+  // Add to user's interview list
+  if (users[req.user.username]) {
+    users[req.user.username].interviews.push(sessionId);
+  }
   
   res.json({
     sessionId,
@@ -198,12 +392,17 @@ app.post('/api/interviews/start', (req, res) => {
 });
 
 // Submit an answer and get next question
-app.post('/api/interviews/:sessionId/answer', (req, res) => {
+app.post('/api/interviews/:sessionId/answer', authenticateToken, (req, res) => {
   const { sessionId } = req.params;
   const { answer } = req.body;
   
   if (!interviewSessions[sessionId]) {
     return res.status(404).json({ error: 'Interview session not found' });
+  }
+  
+  // Check if user owns this session
+  if (interviewSessions[sessionId].userId !== req.user.username) {
+    return res.status(403).json({ error: 'Unauthorized access to this interview' });
   }
   
   const session = interviewSessions[sessionId];
@@ -250,11 +449,16 @@ app.post('/api/interviews/:sessionId/answer', (req, res) => {
 });
 
 // Complete interview and generate scorecard
-app.post('/api/interviews/:sessionId/complete', (req, res) => {
+app.post('/api/interviews/:sessionId/complete', authenticateToken, (req, res) => {
   const { sessionId } = req.params;
   
   if (!interviewSessions[sessionId]) {
     return res.status(404).json({ error: 'Interview session not found' });
+  }
+  
+  // Check if user owns this session
+  if (interviewSessions[sessionId].userId !== req.user.username) {
+    return res.status(403).json({ error: 'Unauthorized access to this interview' });
   }
   
   const session = interviewSessions[sessionId];
@@ -264,17 +468,51 @@ app.post('/api/interviews/:sessionId/complete', (req, res) => {
 });
 
 // Get scorecard for a session
-app.get('/api/interviews/:sessionId/scorecard', (req, res) => {
+app.get('/api/interviews/:sessionId/scorecard', authenticateToken, (req, res) => {
   const { sessionId } = req.params;
   
   if (!interviewSessions[sessionId]) {
     return res.status(404).json({ error: 'Interview session not found' });
   }
   
+  // Check if user owns this session
+  if (interviewSessions[sessionId].userId !== req.user.username) {
+    return res.status(403).json({ error: 'Unauthorized access to this interview' });
+  }
+  
   const session = interviewSessions[sessionId];
   const scorecard = generateScorecard(session);
   
   res.json(scorecard);
+});
+
+// Get user's interview history
+app.get('/api/user/interviews', authenticateToken, (req, res) => {
+  const user = users[req.user.username];
+  
+  if (!user) {
+    return res.status(404).json({ error: 'User not found' });
+  }
+  
+  const userInterviews = user.interviews.map(sessionId => {
+    const session = interviewSessions[sessionId];
+    if (session) {
+      return {
+        sessionId: session.id,
+        candidateName: session.candidateName,
+        position: session.position,
+        startTime: session.startTime,
+        totalQuestions: session.answers.length,
+        completed: session.answers.length === 5
+      };
+    }
+    return null;
+  }).filter(interview => interview !== null);
+  
+  res.json({
+    username: user.username,
+    interviews: userInterviews
+  });
 });
 
 // Helper functions
@@ -361,7 +599,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-const PORT = process.env.PORT || 5001;
+const PORT = process.env.PORT || 8000;
 app.listen(PORT, () => {
   console.log(`Interview Scorecard Backend running on port ${PORT}`);
 });
